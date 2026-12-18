@@ -1,0 +1,7 @@
+{
+  "media_sdk_round23": {
+    "arc": true,
+    "out": "tests/conformance/media_sdk_round23.out",
+    "src": "tests/conformance/media_sdk_round23.zan"
+  }
+}
