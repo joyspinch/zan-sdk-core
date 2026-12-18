@@ -4,7 +4,7 @@ Shared foundation for Zan ecosystem SDK packages: binary-safe multipart builder,
 
 ## Local development
 
-Place this checkout at `packages/Zan.Sdk.Core` in your Zan project. The package manifest is [zan.pkg](zan.pkg) and the sources are under [src/](src/).
+Place this checkout at `.zan-packages/Zan.Sdk.Core` in your Zan project. The package manifest is [zan.pkg](zan.pkg) and the sources are under [src/](src/).
 
 Direct dependencies
 
