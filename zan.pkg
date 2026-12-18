@@ -4,8 +4,9 @@ version = "1.0.0"
 description = "Shared foundation for Zan ecosystem SDK packages: binary-safe multipart builder, RFC 3986 form/query codec, and tolerant JSON coercion helpers"
 author = "Zan Team"
 license = "MIT"
+capabilities = ["File", "Native", "Net", "Process"]
 
 [dependencies]
-Zan.Json = "^1.0.0"
-Zan.Net = "^1.0.0"
-Zan.Security = "^1.0.0"
+Zan.Json = { version = "^1.0.0", source = "github:joyspinch/zan-json#main" }
+Zan.Net = { version = "^1.0.0", source = "github:joyspinch/zan-net#main" }
+Zan.Security = { version = "^1.0.0", source = "github:joyspinch/zan-security#main" }
