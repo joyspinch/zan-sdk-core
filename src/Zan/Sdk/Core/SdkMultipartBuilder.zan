@@ -12,7 +12,7 @@ public class SdkMultipartBuilder {
     private bool closed;
 
     public SdkMultipartBuilder(string boundaryPrefix = "----ZanSdk") {
-        byte[] random = RandomNumberGenerator.GetBytes(16);
+        byte[]? random = RandomNumberGenerator.GetBytes(16);
         if (random == null || random.Length < 16) {
             throw new InvalidOperationException("SdkMultipartBuilder: failed to generate random boundary");
         }
