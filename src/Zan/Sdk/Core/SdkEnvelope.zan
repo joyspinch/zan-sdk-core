@@ -8,26 +8,34 @@ namespace Zan.Sdk.Core;
 // 直接从惰性 Tape 驱动的 JsonValue / JsonDoc 槽位绑定强类型 DTO、列表与字典，
 // 彻底淘汰各 SDK 中先 .ToJson() 再 Json.Deserialize<T>() 的双重解析及数十个手写 Bind 包装方法。
 public class SdkEnvelope {
-    public static T Bind<T>(JsonValue data) {
+    public static T Bind<T>(JsonValue? data) {
         if (data == null || data.IsNull()) { return default(T); }
-        return Json.Bind<T>(data);
+        return Json.Bind<T>((JsonValue)data);
     }
 
-    public static T BindObjectOrNew<T>(JsonValue data) {
+    public static T BindObjectOrNew<T>(JsonValue? data) {
         if (data != null && (data.IsObject() || data.IsString())) {
-            T bound = Json.Bind<T>(data);
+            T bound = Json.Bind<T>((JsonValue)data);
             if ((object)bound != null) { return bound; }
         }
         TypeInfo ti = typeof(T);
+        if (ti.IsNullable) {
+            TypeInfo inner = ti.ElementType;
+            if (inner.Name != null && inner.Name.Length > 0) { ti = inner; }
+        }
         object empty = ti.CreateInstance();
         return empty != null ? (T)empty : default(T);
     }
 
     // 绑定业务对象并自动回填模型上的 `Raw` 诊断引用字段（消除各业务响应类重复手写的静态 Bind 样板）。
-    public static T BindObjectWithRaw<T, TRaw>(JsonValue data, TRaw raw) {
+    public static T BindObjectWithRaw<T, TRaw>(JsonValue? data, TRaw raw) {
         T result = SdkEnvelope.BindObjectOrNew<T>(data);
         if ((object)result != null && (object)raw != null) {
             TypeInfo ti = typeof(T);
+            if (ti.IsNullable) {
+                TypeInfo inner = ti.ElementType;
+                if (inner.Name != null && inner.Name.Length > 0) { ti = inner; }
+            }
             int n = ti.FieldCount;
             for (int i = 0; i < n; i = i + 1) {
                 if (ti.GetFieldName(i) == "Raw") {
@@ -47,25 +55,59 @@ public class SdkEnvelope {
     }
 
     // 提取对象指定子键并直接零重序列化绑定为 T（缺失或 null 时退回 fallback）。
-    public static T BindKey<T>(JsonValue obj, string key, T fallback) {
+    public static T BindKey<T>(JsonValue? obj, string key, T fallback) {
         if (obj == null || !obj.IsObject() || key == null || key.Length == 0) {
             return fallback;
         }
-        JsonValue inner = obj.Get(key);
+        JsonValue? inner = obj.Get(key);
         if (inner == null || inner.IsNull()) {
             return fallback;
         }
-        return Json.Bind<T>(inner);
+        return Json.Bind<T>((JsonValue)inner);
+    }
+
+    // 直接使用编译期单态化的 List<T> 容器装填 JSON 数组节点（避免未单态化 List<T>.CreateInstance 退回 List<object> 导致受检转换异常）。
+    public static List<T> BindArray<T>(JsonValue? arr) {
+        List<T> result = new List<T>();
+        if (arr == null || arr.IsNull()) { return result; }
+        JsonValue actual = (JsonValue)arr;
+        if (actual.IsString()) {
+            string raw = actual.AsString("");
+            if (raw.Length >= 2 && (raw[0] & 255) == 91) {
+                JsonValue? parsed = JsonValue.ParseLenient(raw);
+                if (parsed != null && parsed.IsArray()) {
+                    actual = (JsonValue)parsed;
+                } else {
+                    return result;
+                }
+            } else {
+                return result;
+            }
+        }
+        if (actual.IsObject() && actual.Count() == 1) {
+            JsonValue? single = actual.ValAt(0);
+            if (single != null && single.IsArray()) {
+                actual = (JsonValue)single;
+            } else {
+                return result;
+            }
+        }
+        if (!actual.IsArray()) { return result; }
+        int cnt = actual.Count();
+        result.Reserve(cnt);
+        for (int i = 0; i < cnt; i = i + 1) {
+            JsonValue? elem = actual.At(i);
+            if (elem != null && !elem.IsNull()) {
+                result.Add(Json.Bind<T>((JsonValue)elem));
+            }
+        }
+        return result;
     }
 
     // 提取对象指定数组子键并绑定为非空 List<T>（用于分页信封列表提取）。
-    public static List<T> BindListKey<T>(JsonValue obj, string listKey) {
+    public static List<T> BindListKey<T>(JsonValue? obj, string listKey) {
         if (obj != null && obj.IsObject() && listKey != null && listKey.Length > 0) {
-            JsonValue arr = obj.Get(listKey);
-            if (arr != null && (arr.IsArray() || arr.IsString())) {
-                List<T> parsed = Json.Bind<List<T>>(arr);
-                if (parsed != null) { return parsed; }
-            }
+            return SdkEnvelope.BindArray<T>(obj.Get(listKey));
         }
         return new List<T>();
     }
