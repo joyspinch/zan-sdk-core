@@ -1,10 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using Zan.Security.Cryptography;
 
 namespace Zan.Sdk.Core;
 
-// SDK 统一签名与常量时间验签内核：消除各开放平台重复实现的字典序参数排序、单缓冲 MD5/HMAC 摘要及十六进制编码。
+// SDK 统一签名与常量时间验签内核：消除各开放平台重复实现的字典序参数排序、单缓冲 MD5/HMAC/SHA1 摘要及十六进制/Base64 编码。
 public class SdkSign {
     private static const long MaxSignPayloadBytes = 2147483591L;
 
@@ -109,9 +110,7 @@ public class SdkSign {
         return SdkSign.ToHex(Md5.Hash(buf, totalLen), uppercaseHex);
     }
 
-    // 开放平台标准字典序 MD5 签名：
-    // - 京东 JOS / 淘宝 TOP md5：appendTrailingSecret=true, skipEmptyValues=true, uppercaseHex=true
-    // - 聚水潭 v2：appendTrailingSecret=false, skipEmptyValues=false, uppercaseHex=false
+    // 开放平台标准字典序 MD5 签名（京东 JOS / 聚水潭 v2）。
     public static string Md5SortedParams(Dictionary<string, string> fields, string secret,
                                          bool appendTrailingSecret, bool skipEmptyValues,
                                          bool uppercaseHex, string excludeKey = "sign") {
@@ -142,6 +141,136 @@ public class SdkSign {
         return SdkSign.Md5SortedArrays(keys, vals, cnt, payloadLen, secret, appendTrailingSecret, uppercaseHex);
     }
 
+    // 淘宝 TOP 开放平台多算法统一签名：methodKind 0=hmac-sha256, 1=hmac(MD5), 2=md5，支持附加原始 body（如批量网关）。
+    public static string SignTopParams(Dictionary<string, string> fields, string bodySuffix,
+                                       string secret, int methodKind, string excludeKey = "sign") {
+        if (fields == null || secret == null || secret.Length == 0) {
+            throw new ArgumentException("SdkSign: fields and secret are required");
+        }
+        if (methodKind < 0 || methodKind > 2) {
+            throw new ArgumentException("SdkSign: invalid TOP sign methodKind");
+        }
+        List<string> rawKeys = fields.Keys;
+        int rawCount = rawKeys.Count;
+        string[] keys = new string[rawCount];
+        string[] vals = new string[rawCount];
+        int cnt = 0;
+        long payloadLen = 0L;
+        for (int i = 0; i < rawCount; i = i + 1) {
+            string key = rawKeys[i];
+            if (key == null || key.Length == 0 || (excludeKey != null && key == excludeKey)) {
+                continue;
+            }
+            string val = "";
+            if (!fields.TryGetValue(key, out val) || val == null || val.Length == 0) {
+                continue;
+            }
+            keys[cnt] = key;
+            vals[cnt] = val;
+            cnt = cnt + 1;
+            payloadLen = payloadLen + (long)key.Length + (long)val.Length;
+        }
+        SdkSign.SortPairsInPlace(keys, vals, cnt);
+
+        int secretLen = secret.Length;
+        int bodyLen = bodySuffix == null ? 0 : bodySuffix.Length;
+        long totalLenL = payloadLen + (long)bodyLen + (methodKind == 2 ? (long)secretLen * 2L : 0L);
+        if (totalLenL < 0L || totalLenL > SdkSign.MaxSignPayloadBytes) {
+            throw new InvalidOperationException("SdkSign: signature payload exceeds maximum size");
+        }
+        int totalLen = (int)totalLenL;
+        byte[] buf = new byte[totalLen];
+        int di = 0;
+        if (methodKind == 2) {
+            Buffer.CopyString(secret, 0, buf, 0, secretLen);
+            di = secretLen;
+        }
+        for (int i = 0; i < cnt; i = i + 1) {
+            string k = keys[i];
+            string v = vals[i];
+            int kl = k.Length;
+            int vl = v.Length;
+            Buffer.CopyString(k, 0, buf, di, kl);
+            di = di + kl;
+            Buffer.CopyString(v, 0, buf, di, vl);
+            di = di + vl;
+        }
+        if (bodyLen > 0) {
+            Buffer.CopyString(bodySuffix, 0, buf, di, bodyLen);
+            di = di + bodyLen;
+        }
+        byte[] digest;
+        if (methodKind == 2) {
+            Buffer.CopyString(secret, 0, buf, di, secretLen);
+            digest = Md5.Hash(buf, totalLen);
+        } else if (methodKind == 0) {
+            string msg = Buffer.GetString(buf, 0, totalLen);
+            digest = Hmac.Sha256Mac(secret, secretLen, msg, totalLen);
+        } else {
+            string msg = Buffer.GetString(buf, 0, totalLen);
+            digest = Hmac.Compute(Hmac.MD5, secret, secretLen, msg, totalLen);
+        }
+        return SdkSign.ToHex(digest, true);
+    }
+
+    // 微信支付 V2 等 k1=v1&k2=v2&key=apiKey 形态字典序签名（跳过空值与 sign 字段，支持 MD5 与 HMAC-SHA256）。
+    public static string SignQueryWithKey(Dictionary<string, string> fields, string apiKey,
+                                          bool useHmacSha256 = false, bool uppercaseHex = true,
+                                          string keyParamName = "key", string excludeKey = "sign") {
+        if (fields == null || apiKey == null || apiKey.Length == 0) {
+            throw new ArgumentException("SdkSign: fields and apiKey are required");
+        }
+        List<string> rawKeys = fields.Keys;
+        int rawCount = rawKeys.Count;
+        string[] keys = new string[rawCount];
+        string[] vals = new string[rawCount];
+        int cnt = 0;
+        long payloadLen = 0L;
+        for (int i = 0; i < rawCount; i = i + 1) {
+            string k = rawKeys[i];
+            if (k == null || k.Length == 0 || (excludeKey != null && k == excludeKey)) { continue; }
+            string v = "";
+            if (!fields.TryGetValue(k, out v) || v == null || v.Length == 0) { continue; }
+            keys[cnt] = k;
+            vals[cnt] = v;
+            if (cnt > 0) { payloadLen = payloadLen + 1L; }
+            payloadLen = payloadLen + (long)k.Length + 1L + (long)v.Length;
+            cnt = cnt + 1;
+        }
+        SdkSign.SortPairsInPlace(keys, vals, cnt);
+
+        string kp = (keyParamName != null && keyParamName.Length > 0) ? keyParamName : "key";
+        long suffixLen = (cnt > 0 ? 1L : 0L) + (long)kp.Length + 1L + (long)apiKey.Length;
+        long totalLenL = payloadLen + suffixLen;
+        if (totalLenL < 0L || totalLenL > SdkSign.MaxSignPayloadBytes) {
+            throw new InvalidOperationException("SdkSign: query sign payload exceeds maximum size");
+        }
+        int totalLen = (int)totalLenL;
+        byte[] buf = new byte[totalLen];
+        int di = 0;
+        for (int i = 0; i < cnt; i = i + 1) {
+            if (i > 0) { buf[di] = (byte)38; di = di + 1; }
+            string k = keys[i];
+            string v = vals[i];
+            Buffer.CopyString(k, 0, buf, di, k.Length); di = di + k.Length;
+            buf[di] = (byte)61; di = di + 1;
+            Buffer.CopyString(v, 0, buf, di, v.Length); di = di + v.Length;
+        }
+        if (cnt > 0) { buf[di] = (byte)38; di = di + 1; }
+        Buffer.CopyString(kp, 0, buf, di, kp.Length); di = di + kp.Length;
+        buf[di] = (byte)61; di = di + 1;
+        Buffer.CopyString(apiKey, 0, buf, di, apiKey.Length);
+
+        byte[] digest;
+        if (useHmacSha256) {
+            string msg = Buffer.GetString(buf, 0, totalLen);
+            digest = Hmac.Sha256Mac(apiKey, apiKey.Length, msg, totalLen);
+        } else {
+            digest = Md5.Hash(buf, totalLen);
+        }
+        return SdkSign.ToHex(digest, uppercaseHex);
+    }
+
     // 常量时间校验字典序 MD5 参数签名。
     public static bool VerifyMd5Params(Dictionary<string, string> fields, string secret,
                                        bool appendTrailingSecret, bool skipEmptyValues,
@@ -156,7 +285,7 @@ public class SdkSign {
         return SdkSign.FixedTimeEquals(expected, actual);
     }
 
-    // HMAC-SHA256 十六进制签名（适用于微信支付、巨量引擎及 Webhook 回调验签）。
+    // HMAC-SHA256 十六进制签名。
     public static string HmacSha256Hex(string payload, string secret, bool uppercaseHex = false) {
         if (secret == null || secret.Length == 0) {
             throw new ArgumentException("SdkSign: secret cannot be empty");
@@ -164,5 +293,29 @@ public class SdkSign {
         string msg = payload == null ? "" : payload;
         byte[] mac = Hmac.Sha256Mac(secret, secret.Length, msg, msg.Length);
         return SdkSign.ToHex(mac, uppercaseHex);
+    }
+
+    // HMAC-MD5 十六进制签名。
+    public static string HmacMd5Hex(string payload, string secret, bool uppercaseHex = true) {
+        if (secret == null || secret.Length == 0) {
+            throw new ArgumentException("SdkSign: secret cannot be empty");
+        }
+        string msg = payload == null ? "" : payload;
+        byte[] mac = Hmac.Compute(Hmac.MD5, secret, secret.Length, msg, msg.Length);
+        return SdkSign.ToHex(mac, uppercaseHex);
+    }
+
+    // HMAC-SHA256 Base64 签名（适用于海康 Artemis、阿里云网关及云原生 AK/SK 协议）。
+    public static string HmacSha256Base64(string payload, string secret) {
+        string sec = secret == null ? "" : secret;
+        string msg = payload == null ? "" : payload;
+        byte[] mac = Hmac.Sha256Mac(sec, sec.Length, msg, msg.Length);
+        return Base64.Encode(mac);
+    }
+
+    // Content-MD5 Base64 摘要（空请求体返回空串）。
+    public static string Md5Base64(string body) {
+        if (body == null || body.Length == 0) { return ""; }
+        return Base64.Encode(Md5.Hash(body, body.Length));
     }
 }

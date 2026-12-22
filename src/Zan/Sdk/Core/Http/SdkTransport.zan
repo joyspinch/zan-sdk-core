@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using Zan.Net.External;
 using Zan.Net.Http;
 using Zan.Net.Http.Client;
+using Zan.Net.Tls;
 
 namespace Zan.Sdk.Core.Http;
 
@@ -13,8 +15,8 @@ public delegate Task<string> SdkTokenRefresher(string expiredToken);
 public delegate void SdkRequestTraceFn(string method, string path, int statusCode, long elapsedMs, int attempt, string errorTag);
 
 // SDK 统一 HTTP/HTTPS 传输与多租户会话管道：
-// - 支持 ForkSession() 多租户零锁派生并共享父级热连接池（配置变更时写时分离新池，避免每次 WithAccessToken 新建连接池泄漏）
-// - 统一网关/环回安全校验、重定向与传输层重试门禁、单调时钟耗时计量、诊断追踪回调隔离、退避等待与令牌过期单次刷新能力
+// - 支持 ForkSession() 多租户零锁派生并共享父级热连接池（配置/mTLS/Pin 变更时写时分离新池，避免每次派生新建连接池泄漏）
+// - 原生支持双向 TLS 客户端证书、SPKI 公钥固定、自定义证书校验、字节流/Multipart 传输、响应头提取、单调时钟耗时计量与令牌刷新重放
 public class SdkTransport : IDisposable {
     private string host;
     private int port;
@@ -25,6 +27,10 @@ public class SdkTransport : IDisposable {
     private int maxRetries;
     private int retryBaseDelayMs;
     private ExternalCallPolicy callPolicy;
+    private List<string> tlsPins;
+    private CertPolicyFn certPolicy;
+    private string clientCertificateFile;
+    private string clientPrivateKeyFile;
     private SdkHttpPool httpPool;
     private bool ownsPool;
     private SdkTokenRefresher tokenRefresher;
@@ -41,6 +47,10 @@ public class SdkTransport : IDisposable {
         this.maxRetries = defaultMaxRetries >= 0 ? defaultMaxRetries : 0;
         this.retryBaseDelayMs = defaultRetryBaseMs > 0 ? defaultRetryBaseMs : 500;
         this.callPolicy = null;
+        this.tlsPins = null;
+        this.certPolicy = null;
+        this.clientCertificateFile = "";
+        this.clientPrivateKeyFile = "";
         this.httpPool = new SdkHttpPool();
         this.ownsPool = true;
         this.tokenRefresher = null;
@@ -57,14 +67,18 @@ public class SdkTransport : IDisposable {
         this.maxRetries = 2;
         this.retryBaseDelayMs = 500;
         this.callPolicy = null;
+        this.tlsPins = null;
+        this.certPolicy = null;
+        this.clientCertificateFile = "";
+        this.clientPrivateKeyFile = "";
         this.httpPool = sharedPool;
         this.ownsPool = false;
         this.tokenRefresher = null;
         this.traceFn = null;
     }
 
-    // 派生多租户轻量会话：默认共享父级连接池以在多店铺间复用 keep-alive TCP/TLS 连接；
-    // 若派生会话后续单独修改了网关/超时/策略，自动写时分离独立连接池，互不干扰。
+    // 派生多租户轻量会话：默认共享父级连接池以在多店铺/多广告主间复用 keep-alive TCP/TLS 连接；
+    // 若派生会话后续单独修改了网关/超时/策略/TLS 证书，自动写时分离独立连接池，互不干扰。
     public SdkTransport ForkSession() {
         SdkTransport copy = new SdkTransport(this.httpPool);
         copy.host = this.host;
@@ -76,6 +90,16 @@ public class SdkTransport : IDisposable {
         copy.maxRetries = this.maxRetries;
         copy.retryBaseDelayMs = this.retryBaseDelayMs;
         copy.callPolicy = this.callPolicy;
+        if (this.tlsPins != null) {
+            List<string> clonedPins = new List<string>(this.tlsPins.Count);
+            for (int i = 0; i < this.tlsPins.Count; i = i + 1) {
+                clonedPins.Add(this.tlsPins[i]);
+            }
+            copy.tlsPins = clonedPins;
+        }
+        copy.certPolicy = this.certPolicy;
+        copy.clientCertificateFile = this.clientCertificateFile;
+        copy.clientPrivateKeyFile = this.clientPrivateKeyFile;
         copy.tokenRefresher = this.tokenRefresher;
         copy.traceFn = this.traceFn;
         return copy;
@@ -105,13 +129,17 @@ public class SdkTransport : IDisposable {
     public int MaxRetries { get { return this.maxRetries; } }
     public int RetryBaseDelayMs { get { return this.retryBaseDelayMs; } }
     public ExternalCallPolicy CallPolicy { get { return this.callPolicy; } }
+    public List<string> TlsPins { get { return this.tlsPins; } }
+    public CertPolicyFn CertPolicy { get { return this.certPolicy; } }
+    public string ClientCertificateFile { get { return this.clientCertificateFile; } }
+    public string ClientPrivateKeyFile { get { return this.clientPrivateKeyFile; } }
     public SdkHttpPool Pool { get { return this.httpPool; } }
     public bool OwnsPool { get { return this.ownsPool; } }
     public SdkTokenRefresher TokenRefresher { get { return this.tokenRefresher; } }
     public SdkRequestTraceFn TraceFn { get { return this.traceFn; } }
 
     public void SetEndpoint(string newHost, int newPort, bool tls) {
-        this.host = newHost;
+        this.host = newHost != null ? newHost : "";
         this.port = newPort;
         this.useTls = tls;
         this.OnPoolConfigChanged();
@@ -151,6 +179,27 @@ public class SdkTransport : IDisposable {
         this.OnPoolConfigChanged();
     }
 
+    public void PinPublicKey(string spkiSha256Base64) {
+        if (spkiSha256Base64 != null && spkiSha256Base64.Length > 0) {
+            if (this.tlsPins == null) {
+                this.tlsPins = new List<string>();
+            }
+            this.tlsPins.Add(spkiSha256Base64);
+            this.OnPoolConfigChanged();
+        }
+    }
+
+    public void SetCertPolicy(CertPolicyFn fn) {
+        this.certPolicy = fn;
+        this.OnPoolConfigChanged();
+    }
+
+    public void SetClientCertificate(string certFile, string keyFile) {
+        this.clientCertificateFile = certFile != null ? certFile : "";
+        this.clientPrivateKeyFile = keyFile != null ? keyFile : "";
+        this.OnPoolConfigChanged();
+    }
+
     public void SetTokenRefresher(SdkTokenRefresher refresher) {
         this.tokenRefresher = refresher;
     }
@@ -179,6 +228,23 @@ public class SdkTransport : IDisposable {
         return effective;
     }
 
+    public SdkHttpLease AcquireLease(string targetHost, int targetPort, bool targetTls) {
+        ExternalCallPolicy effectivePolicy = this.BuildEffectivePolicy(targetHost, targetTls);
+        return this.httpPool.Acquire(targetHost, targetPort, targetTls, this.timeoutMs, effectivePolicy,
+            this.tlsPins, this.certPolicy, this.clientCertificateFile, this.clientPrivateKeyFile);
+    }
+
+    public static void ApplyHeaders(HttpClient http, Dictionary<string, string> headers) {
+        if (http == null || headers == null) { return; }
+        foreach (string k in headers) {
+            if (k == null || k.Length == 0) { continue; }
+            string v = null;
+            if (headers.TryGetValue(k, out v) && v != null) {
+                http.SetHeader(k, v);
+            }
+        }
+    }
+
     public void EmitTrace(string method, string path, int statusCode, long elapsedMs, int attempt, string errorTag) {
         SdkRequestTraceFn fn = this.traceFn;
         if (fn == null) { return; }
@@ -189,7 +255,7 @@ public class SdkTransport : IDisposable {
         }
     }
 
-    // 执行单次池化 HTTP 请求（自动归还健康连接、销毁断连，并输出精确状态码与耗时）。
+    // 执行单次池化文本 HTTP 请求（自动归还健康连接、销毁断连，并输出精确状态码与耗时）。
     public async bool TrySendOnceAsync(string targetHost, int targetPort, bool targetTls,
                                        string method, string path, string contentType, string body,
                                        out int statusCode, out string rawBody, out long elapsedMs, out string netError) {
@@ -197,9 +263,8 @@ public class SdkTransport : IDisposable {
         rawBody = "";
         netError = "";
         long startMs = Stopwatch.GetMilliseconds();
-        ExternalCallPolicy effectivePolicy = this.BuildEffectivePolicy(targetHost, targetTls);
         try {
-            using (SdkHttpLease lease = this.httpPool.Acquire(targetHost, targetPort, targetTls, this.timeoutMs, effectivePolicy)) {
+            using (SdkHttpLease lease = this.AcquireLease(targetHost, targetPort, targetTls)) {
                 HttpClient http = lease.Client;
                 if (contentType != null && contentType.Length > 0) {
                     http.SetHeader("Content-Type", contentType);

@@ -1,10 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using Zan.Json;
 
 namespace Zan.Sdk.Core;
 
-// SDK 通用表单/查询编码器：RFC 3986 百分号编码、application/x-www-form-urlencoded 单次缓冲编码与回调切片解码。
+// SDK 通用表单/查询与紧凑列表编码器：RFC 3986 百分号编码、单缓冲表单编码、回调切片解码、JSON 查询拼接与零碎片标量列表拼接。
 public class SdkFormUrlCodec {
     private static const long MaxEncodedBytes = 2147483591L;
 
@@ -87,36 +88,76 @@ public class SdkFormUrlCodec {
         return di;
     }
 
-    // 单遍精确预分配编码 application/x-www-form-urlencoded 报文体（支持空格转 '+' 与大小写十六进制控制）。
-    public static string EncodeForm(Dictionary<string, string> fields, bool spaceAsPlus = true, bool lowerHex = true) {
+    // 单遍精确预分配编码 application/x-www-form-urlencoded 报文体。
+    public static string EncodeForm(Dictionary<string, string> fields, bool spaceAsPlus = true,
+                                    bool lowerHex = true, bool skipNullValues = false) {
         if (fields == null || fields.Count == 0) { return ""; }
         List<string> rawKeys = fields.Keys;
         int n = rawKeys.Count;
+        string[] keys = new string[n];
         string[] vals = new string[n];
-        long totalL = (long)(n - 1);
+        int cnt = 0;
+        long totalL = 0L;
         for (int i = 0; i < n; i = i + 1) {
             string key = rawKeys[i];
-            string val = "";
-            if (!fields.TryGetValue(key, out val) || val == null) { val = ""; }
-            vals[i] = val;
+            if (skipNullValues && (key == null || key.Length == 0)) { continue; }
+            string val = null;
+            bool found = key != null && fields.TryGetValue(key, out val);
+            if (skipNullValues && (!found || val == null)) { continue; }
+            if (key == null) { key = ""; }
+            if (val == null) { val = ""; }
+            keys[cnt] = key;
+            vals[cnt] = val;
+            if (cnt > 0) { totalL = totalL + 1L; }
             totalL = totalL + SdkFormUrlCodec.FormEncodedLength(key, spaceAsPlus) + 1L
                 + SdkFormUrlCodec.FormEncodedLength(val, spaceAsPlus);
             if (totalL > SdkFormUrlCodec.MaxEncodedBytes) {
                 throw new InvalidOperationException("Form-urlencoded payload exceeds maximum size");
             }
+            cnt = cnt + 1;
         }
-        if (totalL <= 0L) { return ""; }
+        if (cnt == 0 || totalL <= 0L) { return ""; }
         int total = (int)totalL;
         byte[] buf = new byte[total];
         int hexBase = lowerHex ? 87 : 55;
         int di = 0;
-        for (int i = 0; i < n; i = i + 1) {
+        for (int i = 0; i < cnt; i = i + 1) {
             if (i > 0) { buf[di] = (byte)38; di = di + 1; }
-            di = SdkFormUrlCodec.WriteFormEncoded(buf, di, rawKeys[i], spaceAsPlus, hexBase);
+            di = SdkFormUrlCodec.WriteFormEncoded(buf, di, keys[i], spaceAsPlus, hexBase);
             buf[di] = (byte)61; di = di + 1;
             di = SdkFormUrlCodec.WriteFormEncoded(buf, di, vals[i], spaceAsPlus, hexBase);
         }
         return Buffer.GetString(buf, 0, total);
+    }
+
+    public static string BuildUrlWithQuery(string basePath, Dictionary<string, string> queryParams,
+                                           bool spaceAsPlus = true, bool lowerHex = true, bool skipNullValues = true) {
+        string path = basePath == null ? "" : basePath;
+        string q = SdkFormUrlCodec.EncodeForm(queryParams, spaceAsPlus, lowerHex, skipNullValues);
+        if (q.Length == 0) { return path; }
+        return path.Contains("?") ? (path + "&" + q) : (path + "?" + q);
+    }
+
+    // 将 JSON 对象查询参数编码追加至 URL 路径（字符串直取原值，数组/对象/数字序列化为 JSON 字面量，自动忽略 null 项）。
+    public static string EncodeJsonQuery(string path, JsonValue query) {
+        string basePath = path == null ? "" : path;
+        if (query == null) { return basePath; }
+        if (!query.IsObject()) { throw new ArgumentException("Query parameters must be a JSON object"); }
+        int cnt = query.Count();
+        if (cnt == 0) { return basePath; }
+        StringBuilder target = new StringBuilder(basePath.Length + cnt * 24);
+        target.Append(basePath);
+        string sep = basePath.IndexOf("?") >= 0 ? "&" : "?";
+        for (int i = 0; i < cnt; i = i + 1) {
+            JsonValue val = query.ValAt(i);
+            if (val == null || val.IsNull()) { continue; }
+            target.Append(sep);
+            target.Append(Encoding.UrlEncode(query.KeyAt(i)));
+            target.Append("=");
+            target.Append(Encoding.UrlEncode(val.IsString() ? val.AsString("") : val.ToJson()));
+            sep = "&";
+        }
+        return target.ToString();
     }
 
     // 按字典序排序参数键后拼接为标准 RFC 3986 URL 查询串（不带前导 '?'）。
@@ -178,5 +219,91 @@ public class SdkFormUrlCodec {
             }
         }
         return Buffer.GetString(buf, 0, di);
+    }
+
+    public static string JoinStringList(List<string> values) {
+        if (values == null || values.Count == 0) { return ""; }
+        return string.Join(",", values);
+    }
+
+    // 单块缓冲逆向直写逗号分隔 int64 列表（零 StringBuilder 与临时字符串分配）。
+    public static string JoinLongList(List<long> values) {
+        if (values == null) { return ""; }
+        int n = values.Count;
+        if (n == 0) { return ""; }
+        long capL = (long)n * 21L;
+        if (capL > SdkFormUrlCodec.MaxEncodedBytes) {
+            throw new ArgumentOutOfRangeException("values", "List exceeds maximum buffer size");
+        }
+        int cap = (int)capL;
+        byte[] buf = new byte[cap];
+        int pos = cap;
+        for (int i = n - 1; i >= 0; i = i - 1) {
+            long v = values[i];
+            if (v == 0L) {
+                pos = pos - 1;
+                buf[pos] = (byte)48;
+            } else {
+                bool neg = v < 0L;
+                long cur = neg ? v : -v;
+                while (cur < 0L) {
+                    long q = cur / 10L;
+                    int rem = (int)(q * 10L - cur);
+                    pos = pos - 1;
+                    buf[pos] = (byte)(48 + rem);
+                    cur = q;
+                }
+                if (neg) {
+                    pos = pos - 1;
+                    buf[pos] = (byte)45;
+                }
+            }
+            if (i > 0) {
+                pos = pos - 1;
+                buf[pos] = (byte)44;
+            }
+        }
+        return Buffer.GetString(buf, pos, cap - pos);
+    }
+
+    public static string JoinDoubleList(List<double> values) {
+        if (values == null) { return ""; }
+        int n = values.Count;
+        if (n == 0) { return ""; }
+        long capL = (long)n * 12L;
+        int initCap = capL > SdkFormUrlCodec.MaxEncodedBytes ? 2147483591 : (int)capL;
+        StringBuilder sb = new StringBuilder(initCap);
+        for (int i = 0; i < n; i = i + 1) {
+            if (i > 0) { sb.Append(","); }
+            sb.Append(Convert.ToString(values[i]));
+        }
+        return sb.ToString();
+    }
+
+    public static string JoinBoolList(List<bool> values) {
+        if (values == null) { return ""; }
+        int n = values.Count;
+        if (n == 0) { return ""; }
+        long totalL = (long)(n - 1);
+        for (int i = 0; i < n; i = i + 1) {
+            totalL = totalL + (values[i] ? 4L : 5L);
+            if (totalL > SdkFormUrlCodec.MaxEncodedBytes) {
+                throw new ArgumentOutOfRangeException("values", "List exceeds maximum buffer size");
+            }
+        }
+        int total = (int)totalL;
+        byte[] buf = new byte[total];
+        int di = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            if (i > 0) { buf[di] = (byte)44; di = di + 1; }
+            if (values[i]) {
+                buf[di] = (byte)116; buf[di + 1] = (byte)114; buf[di + 2] = (byte)117; buf[di + 3] = (byte)101;
+                di = di + 4;
+            } else {
+                buf[di] = (byte)102; buf[di + 1] = (byte)97; buf[di + 2] = (byte)108; buf[di + 3] = (byte)115; buf[di + 4] = (byte)101;
+                di = di + 5;
+            }
+        }
+        return Buffer.GetString(buf, 0, total);
     }
 }

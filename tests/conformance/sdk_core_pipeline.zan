@@ -43,7 +43,7 @@ public class Program {
     }
 
     static void Main() {
-        // 1. SdkSign: JD style (secret + sorted kv + secret, skip empty, UPPER hex) vs Jushuitan style (secret + sorted kv, keep empty, lower hex)
+        // 1. SdkSign: JD/TOP/Jushuitan/WeChatPayV2/Artemis signing primitives
         Dictionary<string, string> jdParams = new Dictionary<string, string>();
         jdParams.Add("v", "2.0");
         jdParams.Add("method", "jingdong.area.province.get");
@@ -57,6 +57,19 @@ public class Program {
         jdParamsNoEmpty.Add("v", "2.0");
         string jdSig2 = SdkSign.Md5SortedParams(jdParamsNoEmpty, "sec", true, true, true, "sign");
         Check(jdSig1.Length == 32 && jdSig1 == jdSig2, "JD MD5 sorted sign skips empty & order-independent");
+
+        string topMd5 = SdkSign.SignTopParams(jdParamsNoEmpty, "", "sec", 2, "sign");
+        string topHmac = SdkSign.SignTopParams(jdParamsNoEmpty, "", "sec", 1, "sign");
+        string topSha256 = SdkSign.SignTopParams(jdParamsNoEmpty, "{\"k\":1}", "sec", 0, "sign");
+        Check(topMd5 == jdSig1 && topHmac.Length == 32 && topSha256.Length == 64, "TOP multi-algorithm SignTopParams");
+
+        string wxV2Md5 = SdkSign.SignQueryWithKey(jdParamsNoEmpty, "wxkey123", false, true);
+        string wxV2Sha = SdkSign.SignQueryWithKey(jdParamsNoEmpty, "wxkey123", true, true);
+        Check(wxV2Md5.Length == 32 && wxV2Sha.Length == 64, "WeChat Pay V2 SignQueryWithKey MD5 & HMAC-SHA256");
+
+        string artemisB64 = SdkSign.HmacSha256Base64("POST\n*/*\napplication/json\n/artemis/api", "sk123");
+        string md5B64 = SdkSign.Md5Base64("{\"a\":1}");
+        Check(artemisB64.Length > 20 && md5B64.Length > 10 && SdkSign.Md5Base64("") == "", "Artemis Base64 HMAC-SHA256 & Content-MD5");
 
         jdParamsNoEmpty.Add("sign", jdSig1);
         Check(SdkSign.VerifyMd5Params(jdParamsNoEmpty, "sec", true, true, true, "sign"), "JD VerifyMd5Params ok");
@@ -73,10 +86,25 @@ public class Program {
         string hmacHex = SdkSign.HmacSha256Hex("hello", "key", false);
         Check(hmacHex.Length == 64 && SdkSign.FixedTimeEquals(hmacHex, SdkSign.HmacSha256Hex("hello", "key", false)), "HMAC-SHA256 hex & FixedTimeEquals");
 
-        // 2. SdkFormUrlCodec: EncodeForm (space as '+') + DecodeFormSlice roundtrip
+        // 2. SdkFormUrlCodec: EncodeForm + BuildUrlWithQuery + EncodeJsonQuery + Join*List + DecodeFormSlice
         string form = SdkFormUrlCodec.EncodeForm(jstParams, true, true);
         Check(form.Contains("a+b%2bc"), "EncodeForm encodes space as '+' and '+' as '%2b'");
         Check(SdkFormUrlCodec.DecodeFormSlice("x=a+b%2bc&y=1", 2, 9, true) == "a b+c", "DecodeFormSlice roundtrip");
+
+        List<long> longs = new List<long>();
+        longs.Add(-9007199254740993L);
+        longs.Add(0L);
+        longs.Add(42L);
+        Check(SdkFormUrlCodec.JoinLongList(longs) == "-9007199254740993,0,42", "JoinLongList exact");
+
+        List<bool> bools = new List<bool>();
+        bools.Add(true);
+        bools.Add(false);
+        Check(SdkFormUrlCodec.JoinBoolList(bools) == "true,false", "JoinBoolList exact");
+
+        JsonValue jq = JsonValue.Parse("{\"advertiser_id\":1001,\"name\":\"a b\",\"skip\":null}");
+        string qUrl = SdkFormUrlCodec.EncodeJsonQuery("/open_api/2/get/", jq);
+        Check(qUrl.StartsWith("/open_api/2/get/?advertiser_id=1001&name=") && !qUrl.Contains("skip"), "EncodeJsonQuery skips null");
 
         // 3. SdkParams: Object & Array payload modes with 64-bit integer precision
         SdkParams objP = new SdkParams()
@@ -103,7 +131,7 @@ public class Program {
         List<MockOrderItem> listBound = SdkEnvelope.BindListKey<MockOrderItem>(jstData, "success_list");
         Check(listBound != null && listBound.Count == 1 && listBound[0].OuterCode == "B2", "SdkEnvelope.BindListKey");
 
-        // 5. SdkTransport: shared-pool multi-tenant ForkSession + Copy-on-Write pool detachment + TokenRefresher + Trace isolation
+        // 5. SdkTransport: shared-pool multi-tenant ForkSession + Copy-on-Write pool detachment (timeout & mTLS/Pin) + TokenRefresher + Trace isolation
         int traceHits = 0;
         using (SdkTransport root = new SdkTransport("api.example.com", 443, true, 15000, 2, 10)) {
             root.SetTokenRefresher(Program.FakeRefresh);
@@ -114,17 +142,20 @@ public class Program {
             Check(root.OwnsPool, "root transport owns pool");
 
             SdkTransport tenantA = root.ForkSession();
-            Check(!tenantA.OwnsPool && tenantA.Pool == root.Pool, "forked tenant session shares parent pool");
+            SdkTransport tenantCert = root.ForkSession();
+            Check(!tenantA.OwnsPool && tenantA.Pool == root.Pool && tenantCert.Pool == root.Pool, "forked tenant sessions share parent pool");
             tenantA.EmitTrace("POST", "/test", 200, 5L, 0, "");
             Check(traceHits == 1, "trace hook invoked and observer exception isolated");
 
             string refreshed = await tenantA.TryRefreshTokenOnceAsync("expired-1");
             Check(refreshed == "fresh-2", "token refresher returns fresh token");
 
-            // Mutating timeout on tenantA detaches its own pool without invalidating root.Pool
             int rootGen = root.Pool.Generation;
             tenantA.SetTimeout(5000);
-            Check(tenantA.OwnsPool && tenantA.Pool != root.Pool && root.Pool.Generation == rootGen, "CoW pool detach preserves parent pool generation");
+            tenantCert.SetClientCertificate("/tmp/c.pem", "/tmp/k.pem");
+            Check(tenantA.OwnsPool && tenantA.Pool != root.Pool && tenantCert.OwnsPool && tenantCert.Pool != root.Pool && root.Pool.Generation == rootGen,
+                "CoW pool detach on timeout & mTLS preserves parent pool generation");
+            tenantCert.Dispose();
             tenantA.Dispose();
         }
 
