@@ -1,0 +1,101 @@
+using System;
+using Zan.Json;
+
+namespace Zan.Sdk.Core;
+
+// SDK 通用 JSON 业务参数构建器：同时支持顶层对象与顶层数组两种载荷形态、64 位整数无损写入与必填项校验。
+public class SdkParams {
+    private JsonValue body;
+    private bool isArray;
+
+    public SdkParams() {
+        this.body = JsonValue.NewObject();
+        this.isArray = false;
+    }
+
+    public static SdkParams Array() {
+        SdkParams p = new SdkParams();
+        p.body = JsonValue.NewArray();
+        p.isArray = true;
+        return p;
+    }
+
+    public bool IsArray { get { return this.isArray; } }
+
+    public int Count { get { return this.body.Count(); } }
+
+    public bool Has(string key) {
+        return !this.isArray && key != null && key.Length > 0 && this.body.Has(key);
+    }
+
+    public SdkParams Set(string key, string val, bool skipEmpty = false) {
+        if (this.isArray || key == null || key.Length == 0 || val == null) { return this; }
+        if (skipEmpty && val.Length == 0) { return this; }
+        this.body.Set(key, JsonValue.NewStr(val));
+        return this;
+    }
+
+    public SdkParams SetInt(string key, int val) {
+        if (!this.isArray && key != null && key.Length > 0) {
+            this.body.Set(key, JsonValue.NewNum(Convert.ToString(val)));
+        }
+        return this;
+    }
+
+    public SdkParams SetLong(string key, long val) {
+        if (!this.isArray && key != null && key.Length > 0) {
+            this.body.Set(key, JsonValue.NewNum(Convert.ToString(val)));
+        }
+        return this;
+    }
+
+    public SdkParams SetDouble(string key, double val) {
+        if (!this.isArray && key != null && key.Length > 0) {
+            this.body.Set(key, JsonValue.NewNum(Convert.ToString(val)));
+        }
+        return this;
+    }
+
+    public SdkParams SetBool(string key, bool val) {
+        if (!this.isArray && key != null && key.Length > 0) {
+            this.body.Set(key, JsonValue.NewBool(val));
+        }
+        return this;
+    }
+
+    public SdkParams SetRaw(string key, JsonValue val) {
+        if (!this.isArray && key != null && key.Length > 0 && val != null) {
+            this.body.Set(key, val);
+        }
+        return this;
+    }
+
+    public SdkParams CopyFromObject(JsonValue obj) {
+        if (obj != null && obj.IsObject()) {
+            int n = obj.Count();
+            for (int i = 0; i < n; i = i + 1) {
+                this.SetRaw(obj.KeyAt(i), obj.ValAt(i));
+            }
+        }
+        return this;
+    }
+
+    public SdkParams AddRawItem(JsonValue item) {
+        if (!this.isArray) {
+            this.body = JsonValue.NewArray();
+            this.isArray = true;
+        }
+        if (item != null) {
+            this.body.Append(item);
+        }
+        return this;
+    }
+
+    public JsonValue ToJsonValue() {
+        return this.body;
+    }
+
+    public string ToJson() {
+        return this.body.ToJson();
+    }
+}

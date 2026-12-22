@@ -1,0 +1,249 @@
+using System;
+using System.Threading.Tasks;
+using Zan.Net.External;
+using Zan.Net.Http;
+using Zan.Net.Http.Client;
+
+namespace Zan.Sdk.Core.Http;
+
+// 令牌过期时由 SDK 传输管道调用的单次异步刷新插槽：返回新 access_token 则自动重签重放一次，返回空串则放弃重放。
+public delegate Task<string> SdkTokenRefresher(string expiredToken);
+
+// 每次底层 HTTP 尝试完成后的可观测性追踪钩子（异常在基座内部吞掉隔离，绝不打断业务流）。
+public delegate void SdkRequestTraceFn(string method, string path, int statusCode, long elapsedMs, int attempt, string errorTag);
+
+// SDK 统一 HTTP/HTTPS 传输与多租户会话管道：
+// - 支持 ForkSession() 多租户零锁派生并共享父级热连接池（配置变更时写时分离新池，避免每次 WithAccessToken 新建连接池泄漏）
+// - 统一网关/环回安全校验、重定向与传输层重试门禁、单调时钟耗时计量、诊断追踪回调隔离、退避等待与令牌过期单次刷新能力
+public class SdkTransport : IDisposable {
+    private string host;
+    private int port;
+    private bool useTls;
+    private bool plainHttp;
+    private int timeoutMs;
+    private bool timeoutCustomized;
+    private int maxRetries;
+    private int retryBaseDelayMs;
+    private ExternalCallPolicy callPolicy;
+    private SdkHttpPool httpPool;
+    private bool ownsPool;
+    private SdkTokenRefresher tokenRefresher;
+    private SdkRequestTraceFn traceFn;
+
+    public SdkTransport(string defaultHost, int defaultPort = 443, bool defaultTls = true,
+                        int defaultTimeoutMs = 30000, int defaultMaxRetries = 2, int defaultRetryBaseMs = 500) {
+        this.host = defaultHost != null ? defaultHost : "";
+        this.port = defaultPort;
+        this.useTls = defaultTls;
+        this.plainHttp = false;
+        this.timeoutMs = defaultTimeoutMs > 0 ? defaultTimeoutMs : 30000;
+        this.timeoutCustomized = false;
+        this.maxRetries = defaultMaxRetries >= 0 ? defaultMaxRetries : 0;
+        this.retryBaseDelayMs = defaultRetryBaseMs > 0 ? defaultRetryBaseMs : 500;
+        this.callPolicy = null;
+        this.httpPool = new SdkHttpPool();
+        this.ownsPool = true;
+        this.tokenRefresher = null;
+        this.traceFn = null;
+    }
+
+    private SdkTransport(SdkHttpPool sharedPool) {
+        this.host = "";
+        this.port = 443;
+        this.useTls = true;
+        this.plainHttp = false;
+        this.timeoutMs = 30000;
+        this.timeoutCustomized = false;
+        this.maxRetries = 2;
+        this.retryBaseDelayMs = 500;
+        this.callPolicy = null;
+        this.httpPool = sharedPool;
+        this.ownsPool = false;
+        this.tokenRefresher = null;
+        this.traceFn = null;
+    }
+
+    // 派生多租户轻量会话：默认共享父级连接池以在多店铺间复用 keep-alive TCP/TLS 连接；
+    // 若派生会话后续单独修改了网关/超时/策略，自动写时分离独立连接池，互不干扰。
+    public SdkTransport ForkSession() {
+        SdkTransport copy = new SdkTransport(this.httpPool);
+        copy.host = this.host;
+        copy.port = this.port;
+        copy.useTls = this.useTls;
+        copy.plainHttp = this.plainHttp;
+        copy.timeoutMs = this.timeoutMs;
+        copy.timeoutCustomized = this.timeoutCustomized;
+        copy.maxRetries = this.maxRetries;
+        copy.retryBaseDelayMs = this.retryBaseDelayMs;
+        copy.callPolicy = this.callPolicy;
+        copy.tokenRefresher = this.tokenRefresher;
+        copy.traceFn = this.traceFn;
+        return copy;
+    }
+
+    private void OnPoolConfigChanged() {
+        if (this.ownsPool) {
+            this.httpPool.Invalidate();
+        } else {
+            this.httpPool = new SdkHttpPool();
+            this.ownsPool = true;
+        }
+    }
+
+    public void Dispose() {
+        if (this.ownsPool && this.httpPool != null) {
+            this.httpPool.Dispose();
+        }
+    }
+
+    public string Host { get { return this.host; } }
+    public int Port { get { return this.port; } }
+    public bool UseTls { get { return this.useTls; } }
+    public bool IsPlainHttp { get { return this.plainHttp; } }
+    public int TimeoutMs { get { return this.timeoutMs; } }
+    public bool TimeoutCustomized { get { return this.timeoutCustomized; } }
+    public int MaxRetries { get { return this.maxRetries; } }
+    public int RetryBaseDelayMs { get { return this.retryBaseDelayMs; } }
+    public ExternalCallPolicy CallPolicy { get { return this.callPolicy; } }
+    public SdkHttpPool Pool { get { return this.httpPool; } }
+    public bool OwnsPool { get { return this.ownsPool; } }
+    public SdkTokenRefresher TokenRefresher { get { return this.tokenRefresher; } }
+    public SdkRequestTraceFn TraceFn { get { return this.traceFn; } }
+
+    public void SetEndpoint(string newHost, int newPort, bool tls) {
+        this.host = newHost;
+        this.port = newPort;
+        this.useTls = tls;
+        this.OnPoolConfigChanged();
+    }
+
+    public void SetPlainHttp(bool enabled = true) {
+        if (this.plainHttp != enabled) {
+            this.plainHttp = enabled;
+            this.OnPoolConfigChanged();
+        }
+    }
+
+    public void SetTimeout(int ms) {
+        if (ms > 0) {
+            this.timeoutMs = ms;
+            this.timeoutCustomized = true;
+            this.OnPoolConfigChanged();
+        }
+    }
+
+    public void SetMaxRetries(int count) {
+        this.maxRetries = count < 0 ? 0 : count;
+    }
+
+    public void SetRetryBaseDelayMs(int ms) {
+        if (ms >= 0) {
+            this.retryBaseDelayMs = ms;
+        }
+    }
+
+    public static bool IsSignedCallPolicyValid(ExternalCallPolicy policy) {
+        return policy == null || (policy.MaxRedirects() == 0 && policy.RetryAttempts() == 0);
+    }
+
+    public void SetCallPolicy(ExternalCallPolicy policy) {
+        this.callPolicy = policy;
+        this.OnPoolConfigChanged();
+    }
+
+    public void SetTokenRefresher(SdkTokenRefresher refresher) {
+        this.tokenRefresher = refresher;
+    }
+
+    public void SetTrace(SdkRequestTraceFn fn) {
+        this.traceFn = fn;
+    }
+
+    public ExternalCallPolicy BuildEffectivePolicy(string targetHost, bool targetTls) {
+        if (this.callPolicy != null) {
+            return this.timeoutCustomized
+                ? SdkHttpPolicy.CloneWithTimeout(this.callPolicy, this.timeoutMs)
+                : this.callPolicy;
+        }
+        ExternalCallPolicy effective = ExternalCallPolicy.Default();
+        if (ExternalTargetPolicy.IsLoopback(targetHost)) {
+            if (!targetTls) {
+                effective.AllowLocalHttp();
+            } else {
+                effective.AllowLoopback();
+            }
+        }
+        if (this.timeoutCustomized) {
+            effective.TotalTimeout(this.timeoutMs);
+        }
+        return effective;
+    }
+
+    public void EmitTrace(string method, string path, int statusCode, long elapsedMs, int attempt, string errorTag) {
+        SdkRequestTraceFn fn = this.traceFn;
+        if (fn == null) { return; }
+        try {
+            fn(method, path, statusCode, elapsedMs, attempt, errorTag != null ? errorTag : "");
+        } catch (Exception _ignored) {
+            // 诊断副作用绝不向业务调用抛异常（server-dev-standards §4.9）。
+        }
+    }
+
+    // 执行单次池化 HTTP 请求（自动归还健康连接、销毁断连，并输出精确状态码与耗时）。
+    public async bool TrySendOnceAsync(string targetHost, int targetPort, bool targetTls,
+                                       string method, string path, string contentType, string body,
+                                       out int statusCode, out string rawBody, out long elapsedMs, out string netError) {
+        statusCode = 0;
+        rawBody = "";
+        netError = "";
+        long startMs = Stopwatch.GetMilliseconds();
+        ExternalCallPolicy effectivePolicy = this.BuildEffectivePolicy(targetHost, targetTls);
+        try {
+            using (SdkHttpLease lease = this.httpPool.Acquire(targetHost, targetPort, targetTls, this.timeoutMs, effectivePolicy)) {
+                HttpClient http = lease.Client;
+                if (contentType != null && contentType.Length > 0) {
+                    http.SetHeader("Content-Type", contentType);
+                }
+                HttpResponse resp = await http.SendAsync(method, path, body);
+                if (resp == null) {
+                    elapsedMs = Stopwatch.GetMilliseconds() - startMs;
+                    netError = "empty HTTP response";
+                    return false;
+                }
+                using (resp) {
+                    statusCode = resp.statusCode;
+                    rawBody = resp.body != null ? resp.body : "";
+                }
+                if (statusCode == 0) {
+                    elapsedMs = Stopwatch.GetMilliseconds() - startMs;
+                    netError = "zero HTTP status";
+                    return false;
+                }
+                lease.MarkHealthy();
+                elapsedMs = Stopwatch.GetMilliseconds() - startMs;
+                return true;
+            }
+        } catch (Exception e) {
+            elapsedMs = Stopwatch.GetMilliseconds() - startMs;
+            netError = e.Message != null ? e.Message : "network error";
+            return false;
+        }
+    }
+
+    public async string TryRefreshTokenOnceAsync(string expiredToken) {
+        SdkTokenRefresher refresher = this.tokenRefresher;
+        if (refresher == null) { return ""; }
+        string next = await refresher(expiredToken != null ? expiredToken : "");
+        if (next == null || next.Length == 0 || next == expiredToken) {
+            return "";
+        }
+        return next;
+    }
+
+    public async Task DelayBackoffAsync(int attempt) {
+        int delay = attempt * this.retryBaseDelayMs;
+        if (delay > 0) {
+            await Task.Delay(delay);
+        }
+    }
+}

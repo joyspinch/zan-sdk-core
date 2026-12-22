@@ -1,0 +1,72 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+
+namespace Zan.Sdk.Core;
+
+// SDK 统一响应信封零二次序列化绑定原语：
+// 直接从惰性 Tape 驱动的 JsonValue / JsonDoc 槽位绑定强类型 DTO、列表与字典，
+// 彻底淘汰各 SDK 中先 .ToJson() 再 Json.Deserialize<T>() 的双重解析及数十个手写 Bind 包装方法。
+public class SdkEnvelope {
+    public static T Bind<T>(JsonValue data) {
+        if (data == null || data.IsNull()) { return default(T); }
+        return Json.Bind<T>(data);
+    }
+
+    public static T BindObjectOrNew<T>(JsonValue data) {
+        if (data != null && (data.IsObject() || data.IsString())) {
+            T bound = Json.Bind<T>(data);
+            if ((object)bound != null) { return bound; }
+        }
+        TypeInfo ti = typeof(T);
+        object empty = ti.CreateInstance();
+        return empty != null ? (T)empty : default(T);
+    }
+
+    // 绑定业务对象并自动回填模型上的 `Raw` 诊断引用字段（消除各业务响应类重复手写的静态 Bind 样板）。
+    public static T BindObjectWithRaw<T, TRaw>(JsonValue data, TRaw raw) {
+        T result = SdkEnvelope.BindObjectOrNew<T>(data);
+        if ((object)result != null && (object)raw != null) {
+            TypeInfo ti = typeof(T);
+            int n = ti.FieldCount;
+            for (int i = 0; i < n; i = i + 1) {
+                if (ti.GetFieldName(i) == "Raw") {
+                    if (ti.GetFieldType(i) == "string") {
+                        string rawStr = raw as string;
+                        if (rawStr != null) {
+                            ((object)result).SetFieldStringAt(i, rawStr);
+                        }
+                    } else {
+                        ((object)result).SetFieldObjectAt(i, (object)raw);
+                    }
+                    break;
+                }
+            }
+        }
+        return result;
+    }
+
+    // 提取对象指定子键并直接零重序列化绑定为 T（缺失或 null 时退回 fallback）。
+    public static T BindKey<T>(JsonValue obj, string key, T fallback) {
+        if (obj == null || !obj.IsObject() || key == null || key.Length == 0) {
+            return fallback;
+        }
+        JsonValue inner = obj.Get(key);
+        if (inner == null || inner.IsNull()) {
+            return fallback;
+        }
+        return Json.Bind<T>(inner);
+    }
+
+    // 提取对象指定数组子键并绑定为非空 List<T>（用于分页信封列表提取）。
+    public static List<T> BindListKey<T>(JsonValue obj, string listKey) {
+        if (obj != null && obj.IsObject() && listKey != null && listKey.Length > 0) {
+            JsonValue arr = obj.Get(listKey);
+            if (arr != null && (arr.IsArray() || arr.IsString())) {
+                List<T> parsed = Json.Bind<List<T>>(arr);
+                if (parsed != null) { return parsed; }
+            }
+        }
+        return new List<T>();
+    }
+}

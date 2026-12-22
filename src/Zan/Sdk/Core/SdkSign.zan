@@ -1,0 +1,168 @@
+using System;
+using System.Collections.Generic;
+using Zan.Security.Cryptography;
+
+namespace Zan.Sdk.Core;
+
+// SDK 统一签名与常量时间验签内核：消除各开放平台重复实现的字典序参数排序、单缓冲 MD5/HMAC 摘要及十六进制编码。
+public class SdkSign {
+    private static const long MaxSignPayloadBytes = 2147483591L;
+
+    // 常量时间字符串比对（防止签名、AppKey、State 比较泄漏时序侧信道）。
+    public static bool FixedTimeEquals(string a, string b) {
+        if (a == null || b == null) { return false; }
+        int diff = a.Length ^ b.Length;
+        int n = a.Length < b.Length ? a.Length : b.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            diff = diff | ((a[i] & 255) ^ (b[i] & 255));
+        }
+        return diff == 0;
+    }
+
+    public static string ToHex(byte[] digest, bool uppercase) {
+        if (digest == null || digest.Length == 0) { return ""; }
+        int n = digest.Length;
+        byte[] hex = new byte[n * 2];
+        int alphaBase = uppercase ? 55 : 87;
+        for (int i = 0; i < n; i = i + 1) {
+            int b = digest[i] & 255;
+            int hi = (b >> 4) & 15;
+            int lo = b & 15;
+            hex[i * 2] = (byte)(hi < 10 ? hi + 48 : hi + alphaBase);
+            hex[i * 2 + 1] = (byte)(lo < 10 ? lo + 48 : lo + alphaBase);
+        }
+        return Buffer.GetString(hex, 0, n * 2);
+    }
+
+    private static void SiftDownPair(string[] keys, string[] vals, int root, int end) {
+        while (true) {
+            int child = root * 2 + 1;
+            if (child >= end) { break; }
+            int swap = root;
+            if (String.CompareOrdinal(keys[swap], keys[child]) < 0) {
+                swap = child;
+            }
+            if (child + 1 < end && String.CompareOrdinal(keys[swap], keys[child + 1]) < 0) {
+                swap = child + 1;
+            }
+            if (swap == root) { break; }
+            string tk = keys[root]; keys[root] = keys[swap]; keys[swap] = tk;
+            string tv = vals[root]; vals[root] = vals[swap]; vals[swap] = tv;
+            root = swap;
+        }
+    }
+
+    private static void SortPairsInPlace(string[] keys, string[] vals, int cnt) {
+        if (cnt <= 1) { return; }
+        if (cnt <= 32) {
+            for (int i = 1; i < cnt; i = i + 1) {
+                string curKey = keys[i];
+                string curVal = vals[i];
+                int j = i - 1;
+                while (j >= 0 && String.CompareOrdinal(keys[j], curKey) > 0) {
+                    keys[j + 1] = keys[j];
+                    vals[j + 1] = vals[j];
+                    j = j - 1;
+                }
+                keys[j + 1] = curKey;
+                vals[j + 1] = curVal;
+            }
+            return;
+        }
+        for (int start = (cnt - 2) / 2; start >= 0; start = start - 1) {
+            SdkSign.SiftDownPair(keys, vals, start, cnt);
+        }
+        for (int end = cnt - 1; end > 0; end = end - 1) {
+            string tk = keys[end]; keys[end] = keys[0]; keys[0] = tk;
+            string tv = vals[end]; vals[end] = vals[0]; vals[0] = tv;
+            SdkSign.SiftDownPair(keys, vals, 0, end);
+        }
+    }
+
+    // 原地按 Ordinal 字典序重排平行键值数组并单缓冲计算 MD5(secret + k1 + v1 + ... [+ secret])。
+    public static string Md5SortedArrays(string[] keys, string[] vals, int cnt, long payloadLen,
+                                         string secret, bool appendTrailingSecret, bool uppercaseHex) {
+        if (secret == null || secret.Length == 0) {
+            throw new ArgumentException("SdkSign: secret cannot be empty");
+        }
+        SdkSign.SortPairsInPlace(keys, vals, cnt);
+        int slen = secret.Length;
+        long totalLenL = (long)slen + payloadLen + (appendTrailingSecret ? (long)slen : 0L);
+        if (payloadLen < 0L || totalLenL < 0L || totalLenL > SdkSign.MaxSignPayloadBytes) {
+            throw new InvalidOperationException("SdkSign: signature payload exceeds maximum size");
+        }
+        int totalLen = (int)totalLenL;
+        byte[] buf = new byte[totalLen];
+        Buffer.CopyString(secret, 0, buf, 0, slen);
+        int di = slen;
+        for (int i = 0; i < cnt; i = i + 1) {
+            string k = keys[i];
+            string v = vals[i];
+            int kl = k != null ? k.Length : 0;
+            int vl = v != null ? v.Length : 0;
+            if (kl > 0) { Buffer.CopyString(k, 0, buf, di, kl); di = di + kl; }
+            if (vl > 0) { Buffer.CopyString(v, 0, buf, di, vl); di = di + vl; }
+        }
+        if (appendTrailingSecret) {
+            Buffer.CopyString(secret, 0, buf, di, slen);
+        }
+        return SdkSign.ToHex(Md5.Hash(buf, totalLen), uppercaseHex);
+    }
+
+    // 开放平台标准字典序 MD5 签名：
+    // - 京东 JOS / 淘宝 TOP md5：appendTrailingSecret=true, skipEmptyValues=true, uppercaseHex=true
+    // - 聚水潭 v2：appendTrailingSecret=false, skipEmptyValues=false, uppercaseHex=false
+    public static string Md5SortedParams(Dictionary<string, string> fields, string secret,
+                                         bool appendTrailingSecret, bool skipEmptyValues,
+                                         bool uppercaseHex, string excludeKey = "sign") {
+        if (fields == null || secret == null || secret.Length == 0) {
+            throw new ArgumentException("SdkSign: fields and secret are required");
+        }
+        List<string> rawKeys = fields.Keys;
+        int rawCount = rawKeys.Count;
+        string[] keys = new string[rawCount];
+        string[] vals = new string[rawCount];
+        int cnt = 0;
+        long payloadLen = 0L;
+        for (int i = 0; i < rawCount; i = i + 1) {
+            string key = rawKeys[i];
+            if (key == null || key.Length == 0 || (excludeKey != null && key == excludeKey)) {
+                continue;
+            }
+            string val = "";
+            if (!fields.TryGetValue(key, out val) || val == null) { val = ""; }
+            if (skipEmptyValues && val.Length == 0) {
+                continue;
+            }
+            keys[cnt] = key;
+            vals[cnt] = val;
+            cnt = cnt + 1;
+            payloadLen = payloadLen + (long)key.Length + (long)val.Length;
+        }
+        return SdkSign.Md5SortedArrays(keys, vals, cnt, payloadLen, secret, appendTrailingSecret, uppercaseHex);
+    }
+
+    // 常量时间校验字典序 MD5 参数签名。
+    public static bool VerifyMd5Params(Dictionary<string, string> fields, string secret,
+                                       bool appendTrailingSecret, bool skipEmptyValues,
+                                       bool uppercaseHex, string signKey = "sign") {
+        if (fields == null || secret == null || secret.Length == 0) { return false; }
+        string keyName = (signKey != null && signKey.Length > 0) ? signKey : "sign";
+        string actual = "";
+        if (!fields.TryGetValue(keyName, out actual) || actual == null || actual.Length != 32) {
+            return false;
+        }
+        string expected = SdkSign.Md5SortedParams(fields, secret, appendTrailingSecret, skipEmptyValues, uppercaseHex, keyName);
+        return SdkSign.FixedTimeEquals(expected, actual);
+    }
+
+    // HMAC-SHA256 十六进制签名（适用于微信支付、巨量引擎及 Webhook 回调验签）。
+    public static string HmacSha256Hex(string payload, string secret, bool uppercaseHex = false) {
+        if (secret == null || secret.Length == 0) {
+            throw new ArgumentException("SdkSign: secret cannot be empty");
+        }
+        string msg = payload == null ? "" : payload;
+        byte[] mac = Hmac.Sha256Mac(secret, secret.Length, msg, msg.Length);
+        return SdkSign.ToHex(mac, uppercaseHex);
+    }
+}

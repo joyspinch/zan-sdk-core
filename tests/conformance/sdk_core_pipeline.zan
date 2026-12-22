@@ -1,0 +1,136 @@
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using Zan.Json;
+using Zan.Sdk.Core;
+using Zan.Sdk.Core.Http;
+
+public class MockOrderItem {
+    public long SkuId;
+    public string OuterCode;
+    public bool IsGift;
+}
+
+public class MockOrderResponse {
+    public long OrderId;
+    public List<MockOrderItem> Items;
+    public string Raw;
+}
+
+public class MockRawRef {
+    public int StatusCode;
+}
+
+public class MockJstResponse {
+    public double SuccessCount;
+    public List<MockOrderItem> SuccessList;
+    public MockRawRef Raw;
+}
+
+public class Program {
+    static int failures = 0;
+
+    static void Check(bool cond, string label) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + label);
+            failures = failures + 1;
+        }
+    }
+
+    static async Task<string> FakeRefresh(string oldTok) {
+        await Task.Delay(1);
+        return oldTok == "expired-1" ? "fresh-2" : "";
+    }
+
+    static void Main() {
+        // 1. SdkSign: JD style (secret + sorted kv + secret, skip empty, UPPER hex) vs Jushuitan style (secret + sorted kv, keep empty, lower hex)
+        Dictionary<string, string> jdParams = new Dictionary<string, string>();
+        jdParams.Add("v", "2.0");
+        jdParams.Add("method", "jingdong.area.province.get");
+        jdParams.Add("app_key", "abc");
+        jdParams.Add("empty_opt", "");
+        string jdSig1 = SdkSign.Md5SortedParams(jdParams, "sec", true, true, true, "sign");
+
+        Dictionary<string, string> jdParamsNoEmpty = new Dictionary<string, string>();
+        jdParamsNoEmpty.Add("method", "jingdong.area.province.get");
+        jdParamsNoEmpty.Add("app_key", "abc");
+        jdParamsNoEmpty.Add("v", "2.0");
+        string jdSig2 = SdkSign.Md5SortedParams(jdParamsNoEmpty, "sec", true, true, true, "sign");
+        Check(jdSig1.Length == 32 && jdSig1 == jdSig2, "JD MD5 sorted sign skips empty & order-independent");
+
+        jdParamsNoEmpty.Add("sign", jdSig1);
+        Check(SdkSign.VerifyMd5Params(jdParamsNoEmpty, "sec", true, true, true, "sign"), "JD VerifyMd5Params ok");
+        Check(!SdkSign.VerifyMd5Params(jdParamsNoEmpty, "wrong", true, true, true, "sign"), "JD VerifyMd5Params rejects wrong secret");
+
+        Dictionary<string, string> jstParams = new Dictionary<string, string>();
+        jstParams.Add("app_key", "app1");
+        jstParams.Add("timestamp", "1764300000");
+        jstParams.Add("biz", "{\"o_id\":99,\"note\":\"a b+c\"}");
+        string jstSig = SdkSign.Md5SortedParams(jstParams, "sec1", false, false, false, "sign");
+        jstParams.Add("sign", jstSig);
+        Check(jstSig.Length == 32 && SdkSign.VerifyMd5Params(jstParams, "sec1", false, false, false, "sign"), "Jushuitan MD5 sorted sign & constant-time verify");
+
+        string hmacHex = SdkSign.HmacSha256Hex("hello", "key", false);
+        Check(hmacHex.Length == 64 && SdkSign.FixedTimeEquals(hmacHex, SdkSign.HmacSha256Hex("hello", "key", false)), "HMAC-SHA256 hex & FixedTimeEquals");
+
+        // 2. SdkFormUrlCodec: EncodeForm (space as '+') + DecodeFormSlice roundtrip
+        string form = SdkFormUrlCodec.EncodeForm(jstParams, true, true);
+        Check(form.Contains("a+b%2bc"), "EncodeForm encodes space as '+' and '+' as '%2b'");
+        Check(SdkFormUrlCodec.DecodeFormSlice("x=a+b%2bc&y=1", 2, 9, true) == "a b+c", "DecodeFormSlice roundtrip");
+
+        // 3. SdkParams: Object & Array payload modes with 64-bit integer precision
+        SdkParams objP = new SdkParams()
+            .Set("empty_skip", "", true)
+            .Set("name", "shop")
+            .SetLong("sku_id", 9007199254740993L)
+            .SetBool("enabled", true);
+        Check(!objP.Has("empty_skip") && objP.Has("name") && objP.ToJson().Contains("9007199254740993"), "SdkParams 64-bit & skipEmpty");
+
+        SdkParams arrP = SdkParams.Array().AddRawItem(JsonValue.NewStr("item1"));
+        Check(arrP.IsArray && arrP.Count == 1 && arrP.ToJson() == "[\"item1\"]", "SdkParams Array mode");
+
+        // 4. SdkEnvelope: zero-reparse BindKey / BindListKey / BindObjectWithRaw (with snake_case & string-wrapped JSON)
+        JsonValue wire = JsonValue.Parse("{\"order_res\":{\"order_id\":\"9007199254740995\",\"items\":\"[{\\\"sku_id\\\":\\\"101\\\",\\\"outer_code\\\":\\\"A1\\\",\\\"is_gift\\\":\\\"1\\\"}]\"}}");
+        MockOrderResponse ord = SdkEnvelope.BindKey<MockOrderResponse>(wire, "order_res", null);
+        Check(ord != null && ord.OrderId == 9007199254740995L && ord.Items != null && ord.Items.Count == 1 && ord.Items[0].SkuId == 101L && ord.Items[0].IsGift, "SdkEnvelope.BindKey zero-reparse + lenient unwrap");
+
+        MockRawRef rawRef = new MockRawRef();
+        rawRef.StatusCode = 200;
+        JsonValue jstData = JsonValue.Parse("{\"success_count\":\"3\",\"success_list\":[{\"sku_id\":55,\"outer_code\":\"B2\",\"is_gift\":false}]}");
+        MockJstResponse jstBound = SdkEnvelope.BindObjectWithRaw<MockJstResponse, MockRawRef>(jstData, rawRef);
+        Check(jstBound != null && jstBound.SuccessCount == 3.0 && jstBound.SuccessList.Count == 1 && jstBound.Raw == rawRef, "SdkEnvelope.BindObjectWithRaw injects Raw reference");
+
+        List<MockOrderItem> listBound = SdkEnvelope.BindListKey<MockOrderItem>(jstData, "success_list");
+        Check(listBound != null && listBound.Count == 1 && listBound[0].OuterCode == "B2", "SdkEnvelope.BindListKey");
+
+        // 5. SdkTransport: shared-pool multi-tenant ForkSession + Copy-on-Write pool detachment + TokenRefresher + Trace isolation
+        int traceHits = 0;
+        using (SdkTransport root = new SdkTransport("api.example.com", 443, true, 15000, 2, 10)) {
+            root.SetTokenRefresher(Program.FakeRefresh);
+            root.SetTrace((string m, string p, int sc, long ms, int att, string err) => {
+                traceHits = traceHits + 1;
+                throw new Exception("observer error must be isolated");
+            });
+            Check(root.OwnsPool, "root transport owns pool");
+
+            SdkTransport tenantA = root.ForkSession();
+            Check(!tenantA.OwnsPool && tenantA.Pool == root.Pool, "forked tenant session shares parent pool");
+            tenantA.EmitTrace("POST", "/test", 200, 5L, 0, "");
+            Check(traceHits == 1, "trace hook invoked and observer exception isolated");
+
+            string refreshed = await tenantA.TryRefreshTokenOnceAsync("expired-1");
+            Check(refreshed == "fresh-2", "token refresher returns fresh token");
+
+            // Mutating timeout on tenantA detaches its own pool without invalidating root.Pool
+            int rootGen = root.Pool.Generation;
+            tenantA.SetTimeout(5000);
+            Check(tenantA.OwnsPool && tenantA.Pool != root.Pool && root.Pool.Generation == rootGen, "CoW pool detach preserves parent pool generation");
+            tenantA.Dispose();
+        }
+
+        if (failures > 0) {
+            throw new Exception("sdk_core_pipeline failed: " + Convert.ToString(failures));
+        }
+        Console.WriteLine("PASS sdk_core_pipeline");
+    }
+}
